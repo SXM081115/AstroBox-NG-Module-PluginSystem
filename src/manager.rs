@@ -5,7 +5,7 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,7 +52,7 @@ pub struct RegisteredProviderDescriptor {
 const FRONT_STORAGE_GET_JSON_METHOD: &str = "host/storage/local/get_json";
 const FRONT_STORAGE_SET_JSON_METHOD: &str = "host/storage/local/set_json";
 const PLUGIN_DISABLED_STORAGE_KEY: &str = "astrobox.plugin.disabled_map";
-const MAX_PLUGIN_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_PLUGIN_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PLUGIN_PACKAGE_FILES: usize = 2048;
 const MAX_PLUGIN_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -765,18 +765,32 @@ impl PluginManager {
             .inspect_err(|err| log::error!("[plugin:{}] Failed to install: {err:#}", name))
     }
 
-    pub async fn add_from_abp(&mut self, _name: &str, path: &Path) -> Result<String> {
-        let package_raw = tokio::fs::read(path).await?;
-        if package_raw.len() > MAX_PLUGIN_PACKAGE_BYTES {
+    pub async fn add_from_abp(
+        &mut self,
+        _name: &str,
+        path: &Path,
+        on_progress: impl FnMut(f32) + Send,
+    ) -> Result<String> {
+        let package = File::open(path)?;
+        let size = package.metadata()?.len();
+        if size > MAX_PLUGIN_PACKAGE_BYTES {
             return Err(anyhow!(
                 "plugin package is too large: {} bytes (limit {} bytes)",
-                package_raw.len(),
+                size,
                 MAX_PLUGIN_PACKAGE_BYTES
             ));
         }
-        let manifest = resolve_manifest_from_abp(&package_raw)?;
+        let mut archive = ZipArchive::new(BufReader::new(package))?;
+        if archive.len() > MAX_PLUGIN_PACKAGE_FILES {
+            return Err(anyhow!(
+                "plugin package contains too many files: {} (limit {})",
+                archive.len(),
+                MAX_PLUGIN_PACKAGE_FILES
+            ));
+        }
+        let manifest = resolve_manifest_from_abp(&mut archive)?;
         let staging_dir = self.create_staging_dir(&manifest.name)?;
-        if let Err(err) = extract_abp_to_dir(&package_raw, &staging_dir) {
+        if let Err(err) = extract_abp_to_dir(archive, &staging_dir, on_progress) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -1275,19 +1289,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
+fn extract_abp_to_dir(
+    mut archive: ZipArchive<BufReader<File>>,
+    destination: &Path,
+    mut on_progress: impl FnMut(f32),
+) -> Result<()> {
     fs::create_dir_all(destination)?;
-    let reader = Cursor::new(package_raw);
-    let mut archive = ZipArchive::new(reader)?;
-    if archive.len() > MAX_PLUGIN_PACKAGE_FILES {
-        return Err(anyhow!(
-            "plugin package contains too many files: {} (limit {})",
-            archive.len(),
-            MAX_PLUGIN_PACKAGE_FILES
-        ));
-    }
     let mut seen_paths = HashSet::new();
     let mut unpacked_bytes = 0u64;
+    let file_count = archive.len();
+    let total = archive.decompressed_size().filter(|size| *size > 0);
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
@@ -1320,7 +1333,23 @@ fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
                 fs::create_dir_all(parent)?;
             }
             let mut outfile = File::create(&outpath)?;
-            std::io::copy(&mut file, &mut outfile)?;
+            // 单个大文件也要能报告进度，并按实际写入量限制解压大小。
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                written += count as u64;
+                anyhow::ensure!(written <= MAX_PLUGIN_UNPACKED_BYTES, "plugin package too large");
+                outfile.write_all(&buffer[..count])?;
+                if let Some(bytes) = total {
+                    on_progress(written as f32 / bytes as f32);
+                }
+            }
+        }
+
+        if total.is_none() {
+            on_progress((i + 1) as f32 / file_count as f32);
         }
 
         #[cfg(unix)]
@@ -1335,10 +1364,7 @@ fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_manifest_from_abp(package_raw: &[u8]) -> Result<PluginManifest> {
-    let reader = Cursor::new(package_raw);
-    let mut archive = ZipArchive::new(reader)?;
-
+fn resolve_manifest_from_abp(archive: &mut ZipArchive<BufReader<File>>) -> Result<PluginManifest> {
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         if file.name()?.ends_with('/') {
@@ -1364,4 +1390,39 @@ fn resolve_manifest_from_abp(package_raw: &[u8]) -> Result<PluginManifest> {
     }
 
     Err(anyhow!("manifest.json not found in plugin package"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn v5_abp_reports_progress_inside_large_entries() -> Result<()> {
+        let mut package = zip::ZipWriter::new(tempfile::tempfile()?);
+        let options = SimpleFileOptions::default();
+        package.start_file("manifest.json", options)?;
+        package.write_all(br#"{
+            "name":"example","version":"1","api_level":5,"wasi_version":0,
+            "author":"","website":"","description":"","icon":"","permissions":[],
+            "entry":"main.js","runtime":"javascript","web_entry":"ui/index.html"
+        }"#)?;
+        package.start_file("main.js", options)?;
+        let script = vec![b' '; 256 * 1024];
+        package.write_all(&script)?;
+        package.start_file("ui/index.html", options)?;
+        package.write_all(b"<main/>")?;
+
+        let mut archive = ZipArchive::new(BufReader::new(package.finish()?))?;
+        assert_eq!(resolve_manifest_from_abp(&mut archive)?.api_level, 5);
+        let target = tempfile::tempdir()?;
+        let mut progress = Vec::new();
+        extract_abp_to_dir(archive, target.path(), |fraction| progress.push(fraction))?;
+        assert!(progress.iter().any(|p| (0.1..0.9).contains(p)));
+        assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(progress.last(), Some(&1.0));
+        assert_eq!(fs::read(target.path().join("main.js"))?, script);
+        assert_eq!(fs::read(target.path().join("ui/index.html"))?, b"<main/>");
+        Ok(())
+    }
 }
